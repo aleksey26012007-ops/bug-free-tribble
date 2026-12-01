@@ -1,0 +1,334 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<style>html,body{margin:0}[hidden]{display:none!important}</style>
+<title>Ночная цитадель</title>
+<style>
+/* один тёмный экран: холст на всю высоту, поверх — HUD и окна */
+:root{--bg:#131a2a;--panel:#1d2740;--fg:#eef1f8;--dim:#9aa6c4;--gold:#ffc94a;--magic:#8f7bff;color-scheme:dark}
+html,body{height:100%;overflow:hidden}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;-webkit-user-select:none;user-select:none;touch-action:none}
+#wrap{position:relative;width:100%;height:100%}
+canvas{display:block;width:100%;height:100%}
+#hud{position:absolute;left:10px;right:10px;top:8px;display:flex;justify-content:space-between;gap:8px;font-weight:700;font-size:14px;pointer-events:none;text-shadow:0 1px 3px #000}
+#night{position:absolute;right:14px;bottom:18px;padding:14px 20px;font-size:16px}
+button{font:inherit;font-weight:700;color:#1b1400;background:var(--gold);border:0;border-radius:10px;cursor:pointer}
+#modal{position:absolute;inset:0;background:#0b1020d9;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto}
+#box{width:100%;max-width:360px;display:flex;flex-direction:column;gap:10px;margin:auto}
+#box h1{margin:0;font-size:26px;text-align:center}
+#box p{margin:0;color:var(--dim);line-height:1.45;text-align:center}
+#box button{padding:12px;text-align:left}
+#box button.card{background:var(--panel);color:var(--fg);border:2px solid var(--magic)}
+.card small{display:block;color:var(--dim);font-weight:400;margin-top:3px}
+#box button.main{text-align:center}
+</style>
+<div id="wrap">
+<canvas id="c"></canvas>
+<div id="hud"><span id="h1"></span><span id="h2"></span></div>
+<button id="night" hidden>Начать ночь</button>
+<div id="modal"><div id="box"></div></div>
+</div>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d');
+const W=1400,H=1400,CX=700,CY=700,LAST=10,TAU=Math.PI*2;
+let S,vw,vh,zoom,joy=null,keys={};
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y),rnd=(a,b)=>a+Math.random()*(b-a);
+
+const TYPES={
+ house:{name:'Дом',cost:[3,4,6],hp:[60,90,130],col:'#d98b5f',r:22},
+ tower:{name:'Башня',cost:[4,6,9],hp:[90,140,200],col:'#8fb3d9',r:20},
+ wall:{name:'Стена',cost:[2,3,5],hp:[220,420,700],col:'#9a9a9a',r:30},
+ keep:{name:'Замок',cost:[0,10,16],hp:[500,800,1200],col:'#cdbb8a',r:46}
+};
+const SPELLS={
+ bolt:{name:'Магическая стрела',d:'Летит в ближайшего врага',cd:.8},
+ orbit:{name:'Орбитальные сферы',d:'Кружат вокруг героя и жгут врагов',cd:0},
+ nova:{name:'Морозное кольцо',d:'Урон и замедление вокруг',cd:3.5},
+ chain:{name:'Цепная молния',d:'Перескакивает между врагами',cd:2.2},
+ meteor:{name:'Метеор',d:'Взрыв по площади в случайного врага',cd:3}
+};
+const PASSIVES={
+ power:{name:'Сила магии',d:'+20% урона заклинаний'},
+ haste:{name:'Ускорение',d:'Перезарядка на 10% быстрее'},
+ boots:{name:'Лёгкий шаг',d:'+10% скорости бега'},
+ vital:{name:'Живучесть',d:'+30 здоровья и полное лечение'},
+ magnet:{name:'Притяжение',d:'Кристаллы подбираются издалека'}
+};
+
+function reset(){
+ const plots=[];
+ const add=(type,x,y)=>plots.push({type,x:CX+x,y:CY+y,lv:0,hp:0,paid:0,t:0});
+ add('house',-110,-90);add('house',110,-90);add('house',-110,95);add('house',110,95);
+ add('tower',0,-170);add('tower',185,0);add('tower',0,175);add('tower',-185,0);
+ add('wall',0,-270);add('wall',285,0);add('wall',0,275);add('wall',-285,0);
+ add('keep',0,0);const keep=plots[plots.length-1];keep.lv=1;keep.hp=500;
+ S={plots,keep,gold:9,night:0,phase:'day',pause:true,over:false,
+  hero:{x:CX,y:CY+80,hp:100,max:100,dead:0},foes:[],shots:[],gems:[],fx:[],queue:[],spawnT:0,
+  spells:{bolt:{lv:1,t:0}},pass:{},level:1,xp:0,need:5,pending:0,sides:[],time:0,payT:0};
+ pickSides();
+}
+function pickSides(){
+ const n=S.night+1,k=n<3?1:n<6?2:n<9?3:4;
+ S.sides=[0,1,2,3].sort(()=>Math.random()-.5).slice(0,k);
+}
+const sidePos=s=>[{x:CX,y:30},{x:W-30,y:CY},{x:CX,y:H-30},{x:30,y:CY}][s];
+
+function startNight(){
+ if(S.phase!=='day'||S.pause)return;
+ S.night++;S.phase='night';$('night').hidden=true;
+ const n=S.night,q=[];
+ for(let i=0;i<6+n*5;i++)q.push(n>=3&&i%6===0?'brute':n>=2&&i%4===0?'runner':'grunt');
+ if(n===5||n===LAST)q.push('boss');
+ S.queue=q;S.spawnT=0;
+}
+function spawn(kind){
+ const p=sidePos(S.sides[Math.random()*S.sides.length|0]),n=S.night,k=1+(n-1)*.18;
+ const b={grunt:{hp:22,sp:46,dmg:7,r:11,col:'#d8506a',xp:1},
+  runner:{hp:15,sp:85,dmg:5,r:9,col:'#f08a3c',xp:1},
+  brute:{hp:90,sp:30,dmg:20,r:18,col:'#8e3fa8',xp:4},
+  boss:{hp:n===LAST?850:420,sp:24,dmg:45,r:36,col:'#5b1f4e',xp:25}}[kind];
+ S.foes.push({...b,kind,x:p.x+rnd(-80,80),y:p.y+rnd(-25,25),hp:b.hp*k,max:b.hp*k,cd:0,slow:0,orb:0});
+}
+function hurt(f,d){
+ if(f.hp<=0)return;
+ f.hp-=d;f.flash=.08;
+ if(f.hp<=0)S.gems.push({x:f.x,y:f.y,v:f.xp});
+}
+const dmgMul=()=>1+.2*(S.pass.power||0);
+function nearest(p,list,range){let best=null,d=range;for(const f of list){const k=dist(p,f);if(f.hp>0&&k<d){d=k;best=f}}return best}
+
+function cast(dt){
+ const h=S.hero,m=dmgMul(),haste=Math.pow(.9,S.pass.haste||0);
+ for(const id in S.spells){
+  const s=S.spells[id],L=s.lv;
+  if(id==='orbit'){
+   for(let i=0;i<L+1;i++){
+    const a=S.time*2.6+i*TAU/(L+1),o={x:h.x+Math.cos(a)*62,y:h.y+Math.sin(a)*62};
+    for(const f of S.foes)if(f.orb<=0&&dist(o,f)<f.r+9){hurt(f,(8+3*L)*m);f.orb=.35}
+   }
+   continue;
+  }
+  s.t-=dt;if(s.t>0)continue;
+  const near=nearest(h,S.foes,id==='nova'?90+L*14:360);
+  if(!near)continue;
+  s.t=SPELLS[id].cd*haste;
+  if(id==='bolt'){
+   const targets=S.foes.filter(f=>dist(h,f)<360).sort((a,b)=>dist(h,a)-dist(h,b));
+   for(let i=0;i<1+(L>>1);i++){
+    const f=targets[i%targets.length],a=Math.atan2(f.y-h.y,f.x-h.x)+(i>=targets.length?rnd(-.2,.2):0);
+    S.shots.push({x:h.x,y:h.y,vx:Math.cos(a)*420,vy:Math.sin(a)*420,dmg:(10+4*L)*m,life:1,col:'#b9adff'});
+   }
+  }else if(id==='nova'){
+   const R=90+L*14;
+   for(const f of S.foes)if(dist(h,f)<R+f.r){hurt(f,(10+6*L)*m);f.slow=1.5}
+   S.fx.push({ring:true,x:h.x,y:h.y,r:R,t:.35,max:.35,col:'#7fe3ff'});
+  }else if(id==='chain'){
+   let from=h,cur=near;const hit=new Set();
+   for(let i=0;i<2+L&&cur;i++){
+    S.fx.push({x:from.x,y:from.y,x2:cur.x,y2:cur.y,t:.15,max:.15,col:'#fff27a'});
+    hurt(cur,(14+5*L)*m);hit.add(cur);from=cur;
+    cur=nearest(from,S.foes.filter(f=>!hit.has(f)),160);
+   }
+  }else if(id==='meteor'){
+   const pool=S.foes.filter(f=>dist(h,f)<360),t=pool[Math.random()*pool.length|0],R=55+L*8;
+   for(const f of S.foes)if(dist(t,f)<R+f.r)hurt(f,(28+12*L)*m);
+   S.fx.push({ring:true,fill:true,x:t.x,y:t.y,r:R,t:.4,max:.4,col:'#ff8a3d'});
+  }
+ }
+}
+
+function levelUp(){
+ S.pause=true;joy=null;
+ const pool=[];
+ for(const id in SPELLS){const l=S.spells[id]?.lv||0;if(l<5)pool.push({id,spell:true,l,...SPELLS[id]})}
+ for(const id in PASSIVES){const l=S.pass[id]||0;if(l<5)pool.push({id,l,...PASSIVES[id]})}
+ pool.sort(()=>Math.random()-.5);
+ const opts=pool.slice(0,3);
+ if(!opts.length){S.pending=0;S.hero.hp=S.hero.max;S.pause=false;return}
+ modal('Уровень '+S.level,'Выбери улучшение',opts.map(o=>({
+  html:`${o.name} <small>${o.l?'ур. '+o.l+' → '+(o.l+1):'новое'} · ${o.d}</small>`,cls:'card',
+  fn:()=>{
+   if(o.spell){(S.spells[o.id]||(S.spells[o.id]={lv:0,t:0})).lv++}
+   else{S.pass[o.id]=o.l+1;if(o.id==='vital'){S.hero.max+=30;S.hero.hp=S.hero.max}}
+   S.pending--;close();if(S.pending>0)levelUp();
+  }})));
+}
+function modal(title,text,buttons){
+ S.pause=true;const box=$('box');box.innerHTML=`<h1>${title}</h1><p>${text}</p>`;
+ for(const b of buttons){const e=document.createElement('button');e.innerHTML=b.html;e.className=b.cls||'main';
+  // небольшая задержка, чтобы не выбрать карту случайным касанием
+  const born=performance.now();e.onclick=()=>{if(performance.now()-born>250)b.fn()};box.appendChild(e)}
+ $('modal').hidden=false;
+}
+function close(){$('modal').hidden=true;S.pause=false}
+function end(win){
+ S.over=true;
+ modal(win?'Победа!':'Замок пал',win?'Все 10 ночей пережиты.':'Ты продержался до ночи '+S.night+'.',
+  [{html:'Играть снова',fn:()=>{reset();close();$('night').hidden=false}}]);
+}
+function dawn(){
+ S.phase='day';let income=2;
+ for(const p of S.plots){if(!p.lv)continue;
+  if(p.type==='house'&&p.hp>0)income+=p.lv+1;
+  p.hp=TYPES[p.type].hp[p.lv-1];}
+ S.gold+=income;S.hero.hp=S.hero.max;S.hero.dead=0;
+ for(const e of S.gems)gain(e.v);S.gems=[];S.shots=[];
+ S.fx.push({text:'Рассвет: +'+income+' золота',t:2.5,max:2.5});
+ if(S.night>=LAST)return end(true);
+ pickSides();$('night').hidden=false;
+}
+function gain(v){
+ S.xp+=v;
+ while(S.xp>=S.need){S.xp-=S.need;S.level++;S.need=Math.round(S.need*1.22+2);S.pending++}
+}
+
+function update(dt){
+ S.time+=dt;const h=S.hero;
+ let mx=(keys.d||keys.arrowright?1:0)-(keys.a||keys.arrowleft?1:0),my=(keys.s||keys.arrowdown?1:0)-(keys.w||keys.arrowup?1:0);
+ if(joy){mx=(joy.x-joy.sx)/45;my=(joy.y-joy.sy)/45}
+ const len=Math.hypot(mx,my);if(len>1){mx/=len;my/=len}
+ if(h.dead>0){h.dead-=dt;if(h.dead<=0){h.hp=h.max;h.x=CX;h.y=CY+80}}
+ else{
+  const sp=165*(1+.1*(S.pass.boots||0));
+  h.x=Math.max(20,Math.min(W-20,h.x+mx*sp*dt));h.y=Math.max(20,Math.min(H-20,h.y+my*sp*dt));
+ }
+ // стройка: днём стой на площадке, золото вкладывается само
+ S.active=null;
+ if(S.phase==='day'){
+  S.active=S.plots.find(p=>p.lv<3&&dist(h,p)<TYPES[p.type].r+16)||null;
+  const p=S.active;
+  if(p&&len<.2&&S.gold>0){
+   S.payT+=dt;
+   if(S.payT>.18){S.payT=0;S.gold--;p.paid++;
+    if(p.paid>=TYPES[p.type].cost[p.lv]){p.paid=0;p.lv++;p.hp=TYPES[p.type].hp[p.lv-1]}}
+  }else S.payT=0;
+ }else{
+  S.spawnT-=dt;
+  if(S.queue.length&&S.spawnT<=0){spawn(S.queue.shift());S.spawnT=Math.max(.18,.9-S.night*.07)}
+  if(h.dead<=0)cast(dt);
+  for(const f of S.foes){
+   if(f.hp<=0)continue;
+   f.cd-=dt;f.slow-=dt;f.orb-=dt;f.flash-=dt;
+   let t=null,tr=0;
+   for(const p of S.plots)if(p.lv&&p.hp>0&&dist(f,p)<TYPES[p.type].r+f.r+55){t=p;tr=TYPES[p.type].r;break}
+   if(h.dead<=0&&dist(f,h)<110){t=h;tr=12}
+   if(!t){t=S.keep;tr=TYPES.keep.r}
+   const d=dist(f,t)||1;
+   if(d>tr+f.r){const v=f.sp*(f.slow>0?.45:1)*dt/d;f.x+=(t.x-f.x)*v;f.y+=(t.y-f.y)*v}
+   else if(f.cd<=0){f.cd=1;t.hp-=f.dmg;if(t===h&&h.hp<=0&&h.dead<=0)h.dead=6}
+  }
+  for(const p of S.plots)if(p.type==='tower'&&p.lv&&p.hp>0){
+   p.t-=dt;if(p.t>0)continue;
+   const f=nearest(p,S.foes,180+p.lv*20);if(!f)continue;
+   p.t=1.05-p.lv*.15;const a=Math.atan2(f.y-p.y,f.x-p.x);
+   S.shots.push({x:p.x,y:p.y,vx:Math.cos(a)*460,vy:Math.sin(a)*460,dmg:7+p.lv*5,life:.8,col:'#ffe7a8'});
+  }
+  for(const s of S.shots){
+   s.x+=s.vx*dt;s.y+=s.vy*dt;s.life-=dt;
+   const f=S.foes.find(f=>f.hp>0&&dist(s,f)<f.r+6);if(f){hurt(f,s.dmg);s.life=0}
+  }
+  S.shots=S.shots.filter(s=>s.life>0);
+  S.foes=S.foes.filter(f=>f.hp>0);
+  const mag=55+45*(S.pass.magnet||0);
+  S.gems=S.gems.filter(e=>{
+   if(h.dead>0)return true;
+   const d=dist(e,h);if(d<18){gain(e.v);return false}
+   if(d<mag){e.x+=(h.x-e.x)/d*340*dt;e.y+=(h.y-e.y)/d*340*dt}
+   return true;
+  });
+  if(S.keep.hp<=0)return end(false);
+  if(!S.queue.length&&!S.foes.length)dawn();
+ }
+ for(const e of S.fx)e.t-=dt;S.fx=S.fx.filter(e=>e.t>0);
+ if(S.pending>0&&!S.over&&!S.pause)levelUp();
+}
+
+function circle(x,y,r,c){g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,TAU);g.fill()}
+function bar(x,y,w,v,c){g.fillStyle='#0008';g.fillRect(x-w/2,y,w,5);g.fillStyle=c;g.fillRect(x-w/2,y,w*Math.max(0,v),5)}
+function label(t,x,y,c,s){g.font=`700 ${s||12}px system-ui`;g.textAlign='center';g.fillStyle='#000a';g.fillText(t,x+1,y+1);g.fillStyle=c||'#fff';g.fillText(t,x,y)}
+function draw(){
+ const h=S.hero,night=S.phase==='night';
+ g.setTransform(1,0,0,1,0,0);g.fillStyle='#0a0f1a';g.fillRect(0,0,cv.width,cv.height);
+ const k=zoom*(cv.width/vw);
+ const clamp=(v,view,size)=>view>=size?size/2:Math.max(view/2,Math.min(size-view/2,v));
+ const camx=clamp(h.x,vw/zoom,W),camy=clamp(h.y,vh/zoom,H);
+ g.setTransform(k,0,0,k,cv.width/2-camx*k,cv.height/2-camy*k);
+ g.fillStyle=night?'#1e3040':'#5d8f58';g.fillRect(0,0,W,H);
+ g.fillStyle=night?'#26394a':'#689b60';
+ for(let x=0;x<W;x+=100)for(let y=0;y<H;y+=100)if((x+y)/100%2)g.fillRect(x,y,100,100);
+ g.fillStyle=night?'#4a4652':'#b9a678';g.fillRect(CX-22,0,44,H);g.fillRect(0,CY-22,W,44);
+ for(const p of S.plots){
+  const T=TYPES[p.type],r=T.r;
+  if(!p.lv||p.hp<=0){
+   g.setLineDash([6,5]);g.strokeStyle='#ffffffaa';g.lineWidth=2;g.beginPath();g.arc(p.x,p.y,r,0,TAU);g.stroke();g.setLineDash([]);
+   if(!night||p.lv)label(p.lv?'руины':T.name,p.x,p.y+4);
+  }else{
+   g.fillStyle='#0004';g.fillRect(p.x-r+4,p.y-r+8,r*2,r*2-4);
+   if(p.type==='wall'){g.fillStyle=T.col;g.fillRect(p.x-r,p.y-14,r*2,28);g.fillStyle='#777';for(let i=0;i<4;i++)g.fillRect(p.x-r+i*16,p.y-20,10,8)}
+   else if(p.type==='house'){g.fillStyle='#e8d6b0';g.fillRect(p.x-18,p.y-8,36,26);g.fillStyle=T.col;g.beginPath();g.moveTo(p.x-24,p.y-6);g.lineTo(p.x,p.y-28);g.lineTo(p.x+24,p.y-6);g.fill()}
+   else if(p.type==='tower'){g.fillStyle=T.col;g.fillRect(p.x-14,p.y-26,28,44);g.fillStyle='#3d5c85';g.fillRect(p.x-19,p.y-34,38,12)}
+   else{g.fillStyle=T.col;g.fillRect(p.x-38,p.y-28,76,62);g.fillRect(p.x-46,p.y-42,22,44);g.fillRect(p.x+24,p.y-42,22,44);g.fillStyle='#b4444f';g.fillRect(p.x-3,p.y-60,18,12);g.fillStyle='#555';g.fillRect(p.x-3,p.y-60,3,34);g.fillStyle='#5a4630';g.fillRect(p.x-10,p.y+8,20,26)}
+   label('★'.repeat(p.lv),p.x,p.y+r+12,'#ffd96b',10);
+   if(night||p.type==='keep')bar(p.x,p.y-r-22,r*2,p.hp/T.hp[p.lv-1],'#6fdc7a');
+  }
+  if(p===S.active){
+   label(`${p.lv?'Улучшить: ':''}${T.name} ${p.paid}/${T.cost[p.lv]} ●`,p.x,p.y-r-30,'#ffc94a',14);
+   label(S.gold?'стой на месте':'нет золота',p.x,p.y-r-14);
+  }
+ }
+ for(const e of S.gems){g.fillStyle='#4ff0d0';g.beginPath();g.moveTo(e.x,e.y-6);g.lineTo(e.x+5,e.y);g.lineTo(e.x,e.y+6);g.lineTo(e.x-5,e.y);g.fill()}
+ for(const f of S.foes){
+  circle(f.x,f.y,f.r,f.flash>0?'#fff':f.slow>0?'#6aa8c8':f.col);
+  circle(f.x-f.r*.35,f.y-f.r*.15,f.r*.16,'#ffe96b');circle(f.x+f.r*.35,f.y-f.r*.15,f.r*.16,'#ffe96b');
+  if(f.hp<f.max)bar(f.x,f.y-f.r-9,f.r*2,f.hp/f.max,'#ff6b6b');
+ }
+ for(const s of S.shots)circle(s.x,s.y,4,s.col);
+ if(h.dead<=0){
+  circle(h.x+2,h.y+5,13,'#0004');circle(h.x,h.y,12,'#6c54f0');
+  g.fillStyle='#3c2a9c';g.beginPath();g.moveTo(h.x-15,h.y-6);g.lineTo(h.x,h.y-30);g.lineTo(h.x+15,h.y-6);g.fill();
+  bar(h.x,h.y+17,30,h.hp/h.max,'#6fdc7a');
+  const o=S.spells.orbit;
+  if(o&&night)for(let i=0;i<o.lv+1;i++){const a=S.time*2.6+i*TAU/(o.lv+1);circle(h.x+Math.cos(a)*62,h.y+Math.sin(a)*62,8,'#d58bff')}
+ }else label('Возрождение '+Math.ceil(h.dead),CX,CY+80,'#fff',16);
+ for(const e of S.fx){
+  if(e.text)continue;g.globalAlpha=e.t/e.max;g.strokeStyle=g.fillStyle=e.col;g.lineWidth=4;g.beginPath();
+  if(e.ring){g.arc(e.x,e.y,e.r*(1-.5*e.t/e.max),0,TAU);e.fill?g.fill():g.stroke()}
+  else{g.moveTo(e.x,e.y);g.lineTo((e.x+e.x2)/2+rnd(-12,12),(e.y+e.y2)/2+rnd(-12,12));g.lineTo(e.x2,e.y2);g.stroke()}
+  g.globalAlpha=1;
+ }
+ // экранный слой
+ const d=cv.width/vw;g.setTransform(d,0,0,d,0,0);
+ if(!night)for(const s of S.sides){
+  const p=sidePos(s),x=Math.max(34,Math.min(vw-34,(p.x-camx)*zoom+vw/2)),y=Math.max(70,Math.min(vh-90,(p.y-camy)*zoom+vh/2));
+  circle(x,y,17,'#c4374f');label('⚔',x,y+6,'#fff',18);
+ }
+ g.fillStyle='#0008';g.fillRect(10,32,vw-20,6);g.fillStyle='#4ff0d0';g.fillRect(10,32,(vw-20)*S.xp/S.need,6);
+ const note=S.fx.find(e=>e.text);if(note)label(note.text,vw/2,66,'#ffc94a',17);
+ if(joy){g.globalAlpha=.35;circle(joy.sx,joy.sy,45,'#fff');g.globalAlpha=.8;
+  const dx=joy.x-joy.sx,dy=joy.y-joy.sy,l=Math.max(1,Math.hypot(dx,dy)/45);circle(joy.sx+dx/l,joy.sy+dy/l,20,'#fff');g.globalAlpha=1}
+ $('h1').textContent=`● ${S.gold} золота · ур. ${S.level}`;
+ $('h2').textContent=night?`Ночь ${S.night}/${LAST} · врагов ${S.foes.length+S.queue.length}`:`День ${S.night+1}/${LAST}`;
+}
+
+function resize(){
+ const r=cv.getBoundingClientRect(),d=Math.min(devicePixelRatio||1,2);
+ vw=r.width||360;vh=r.height||640;cv.width=vw*d;cv.height=vh*d;
+ zoom=Math.max(.55,Math.min(1.5,Math.min(vw,vh)/520));
+}
+addEventListener('resize',resize);
+const pos=e=>{const r=cv.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top}};
+cv.addEventListener('pointerdown',e=>{if(joy)return;const p=pos(e);joy={id:e.pointerId,sx:p.x,sy:p.y,x:p.x,y:p.y};try{cv.setPointerCapture(e.pointerId)}catch{}});
+cv.addEventListener('pointermove',e=>{if(joy&&e.pointerId===joy.id)Object.assign(joy,pos(e))});
+for(const n of['pointerup','pointercancel'])cv.addEventListener(n,e=>{if(joy&&e.pointerId===joy.id)joy=null});
+addEventListener('keydown',e=>{keys[e.key.toLowerCase()]=true;if(e.code==='Space'&&!$('night').hidden){e.preventDefault();startNight()}});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+addEventListener('blur',()=>{keys={};joy=null});
+$('night').onclick=startNight;
+
+let last=0;
+function loop(t){const dt=Math.min(.05,(t-last)/1000||0);last=t;if(!S.pause)update(dt);draw();requestAnimationFrame(loop)}
+reset();resize();
+modal('Ночная цитадель','Днём води героя пальцем и стой на пунктирных кругах, чтобы строить. Дома дают золото, башни и стены защищают.<br><br>Ночью магия бьёт сама: уклоняйся, собирай кристаллы и выбирай улучшения.<br><br>Продержись 10 ночей и сохрани замок.',
+ [{html:'Играть',fn:()=>{close();$('night').hidden=false}}]);
+requestAnimationFrame(loop);
+</script>
